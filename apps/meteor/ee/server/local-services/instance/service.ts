@@ -2,7 +2,6 @@ import os from 'node:os';
 
 import type { AppStatusReport } from '@rocket.chat/core-services';
 import { Apps, License, ServiceClassInternal, Settings } from '@rocket.chat/core-services';
-import type { IInstanceStatus } from '@rocket.chat/core-typings';
 import { InstanceStatus, defaultPingInterval, indexExpire } from '@rocket.chat/instance-status';
 import { InstanceStatus as InstanceStatusRaw } from '@rocket.chat/models';
 import { StreamerCentral } from '@rocket.chat/streamer';
@@ -10,6 +9,8 @@ import EJSON from 'ejson';
 import type { BrokerNode } from 'moleculer';
 import { ServiceBroker, Transporters, Serializers } from 'moleculer';
 
+import type { InstancePeer } from './InstanceDiscovery';
+import { InstanceDiscovery } from './InstanceDiscovery';
 import { getLogger } from './getLogger';
 import { getTransporter } from './getTransporter';
 import { SystemLogger } from '../../../../server/lib/logger/system';
@@ -34,6 +35,8 @@ export class InstanceService extends ServiceClassInternal implements IInstanceSe
 	protected name = 'instance';
 
 	private broadcastStarted = false;
+
+	private discovery?: InstanceDiscovery;
 
 	private transporter: Transporters.TCP | Transporters.NATS;
 
@@ -117,37 +120,17 @@ export class InstanceService extends ServiceClassInternal implements IInstanceSe
 				},
 			},
 		});
-
-		if (isTransporterTCP) {
-			const changeStream = InstanceStatusRaw.watchActiveInstances();
-
-			changeStream
-				.on('change', (change) => {
-					if (change.operationType === 'update') {
-						return;
-					}
-					if (change.operationType === 'insert' && change.fullDocument?.extraInformation?.tcpPort) {
-						this.connectNode(change.fullDocument);
-						return;
-					}
-					if (change.operationType === 'delete') {
-						this.disconnectNode(change.documentKey._id);
-					}
-				})
-				.once('error', (err) => {
-					SystemLogger.error({ msg: 'Error in InstanceStatus change stream:', err });
-				});
-		}
 	}
 
-	private connectNode(record: IInstanceStatus) {
+	private connectNode(record: InstancePeer) {
 		if (record._id === InstanceStatus.id()) {
 			return;
 		}
 
 		const { host, tcpPort } = record.extraInformation;
 
-		(this.broker?.transit?.tx as any).addOfflineNode(record._id, host, tcpPort);
+		const transporter = this.broker.transit?.tx as any;
+		transporter.addOfflineNode(record._id, host, tcpPort);
 	}
 
 	private disconnectNode(nodeId: string) {
@@ -178,6 +161,20 @@ export class InstanceService extends ServiceClassInternal implements IInstanceSe
 
 		await InstanceStatus.registerInstance('rocket.chat', instance);
 
+		if (this.transporter instanceof Transporters.TCP) {
+			this.discovery = new InstanceDiscovery({
+				localId: InstanceStatus.id(),
+				interval: defaultPingInterval * 1000,
+				findPeers: () =>
+					InstanceStatusRaw.find({}, { projection: { '_id': 1, 'extraInformation.host': 1, 'extraInformation.tcpPort': 1 } }).toArray(),
+				hasPeer: (id) => Boolean((this.broker.transit?.tx as any).getNode(id)),
+				connect: (record) => this.connectNode(record),
+				disconnect: (id) => this.disconnectNode(id),
+				onError: (err) => SystemLogger.error({ msg: 'Error reconciling InstanceStatus registry; discovery will retry:', err }),
+			});
+			await this.discovery.start();
+		}
+
 		try {
 			const hasLicense = await License.hasModule('scalability');
 			if (!hasLicense) {
@@ -190,6 +187,11 @@ export class InstanceService extends ServiceClassInternal implements IInstanceSe
 		} catch (error) {
 			console.error('Instance service did not start correctly', error);
 		}
+	}
+
+	override async stopped() {
+		this.discovery?.stop();
+		await this.broker.stop();
 	}
 
 	private async startBroadcast() {
