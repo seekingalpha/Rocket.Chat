@@ -5,6 +5,11 @@
 	flex-direction: column;
 	width: 100vw;
 	height: 100vh;
+
+	/* Allow the root flex item to shrink below the virtualized lists' content height. */
+	min-height: 0;
 	padding: 0;
-	block-size: -webkit-fill-available;
+
+	/* Use the body's definite height so Safari also resizes the root with the viewport. */
+	block-size: 100%;
 }
